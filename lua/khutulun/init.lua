@@ -258,6 +258,27 @@ function M.chmod_x(target)
 	vim.cmd.edit() -- reload the file
 end
 
+---Quote a path for the shell, only when it contains special characters
+---@param path string
+---@return string
+local function shell_quote(path)
+	if path:match("^[%w%%%+,%-%./:=@_][%w%%%+,%-%./:=@_~]*$") then
+		return path
+	end
+	return "'" .. path:gsub("'", "'\\''") .. "'"
+end
+
+---Quote a path for the shell, keeping a leading `~/` unquoted so it still expands
+---@param path string
+---@return string
+local function shell_quote_home(path)
+	local rest = path:match("^~/(.+)$")
+	if rest then
+		return "~/" .. shell_quote(rest)
+	end
+	return shell_quote(path)
+end
+
 function M.yank(contents)
 	vim.fn.setreg("0", contents)
 	vim.fn.setreg('"', contents)
@@ -277,7 +298,7 @@ function M.yank_absolute_path(source)
 	if source == "" then
 		return
 	end
-	M.yank(vim.fn.fnamemodify(source, ":p:~"))
+	M.yank(shell_quote_home(vim.fn.fnamemodify(source, ":p:~")))
 end
 
 ---Copy relative path of current file
@@ -286,7 +307,7 @@ function M.yank_relative_path(source)
 	if source == "" then
 		return
 	end
-	M.yank(vim.fn.fnamemodify(source, ":."))
+	M.yank(shell_quote(vim.fn.fnamemodify(source, ":.")))
 end
 
 ---Copy name of current file
@@ -295,7 +316,7 @@ function M.yank_filename(source)
 	if source == "" then
 		return
 	end
-	M.yank(vim.fn.fnamemodify(source, ":t"))
+	M.yank(shell_quote(vim.fn.fnamemodify(source, ":t")))
 end
 
 function M.setup(user_config)
