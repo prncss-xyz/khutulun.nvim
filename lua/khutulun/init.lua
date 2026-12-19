@@ -3,25 +3,41 @@ local M = {}
 local tables = require "khutulun.utils.tables"
 local files = require "khutulun.utils.files"
 
--- see plenary
-local path_sep = "/"
-
 local log_error = vim.log.levels.ERROR
 
 local function get_filepath(filepath)
-	if filepath then
-		return vim.fn.fnamemodify(filepath, "%")
-	else
-		return vim.fn.expand "%"
+	return vim.fn.fnamemodify(filepath or vim.fn.expand "%", ":.")
+end
+
+local function find_buffer(filepath)
+	local fullpath = vim.fn.fnamemodify(filepath, ":p")
+	for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
+		if
+			vim.api.nvim_buf_is_loaded(bufnr)
+			and vim.api.nvim_buf_get_name(bufnr) == fullpath
+		then
+			return bufnr
+		end
 	end
 end
 
+local function update(filepath)
+	local bufnr = find_buffer(filepath)
+	if bufnr then
+		vim.api.nvim_buf_call(bufnr, function()
+			vim.cmd.update()
+		end)
+	end
+end
+
+local function edit(target)
+	vim.cmd.edit { target, magic = { file = false } }
+end
+
 M.config = {
-	create = function(target)
-		vim.cmd.edit(target)
-	end,
-	bdelete = function()
-		vim.cmd.bdelete()
+	create = edit,
+	bdelete = function(bufnr)
+		vim.cmd.bdelete(bufnr)
 	end,
 	move = function(_source, _target)
 		error "'move' option is not configured"
@@ -64,9 +80,8 @@ local function ensure_dir(target)
 end
 
 local function mv(source, target)
-	-- `file_op` already ensures they `source ~= target`
-	source = vim.fn.fnamemodify(source, "%:p")
-	target = vim.fn.fnamemodify(target, "%:p")
+	source = vim.fn.fnamemodify(source, ":p")
+	target = vim.fn.fnamemodify(target, ":p")
 	if files.is_file(target) then
 		vim.notify("Could not rename file: target already exists", log_error)
 		return
@@ -79,15 +94,18 @@ function M.move(source)
 	if source == "" then
 		return
 	end
-	vim.cmd.update(source)
+	update(source)
 	local dirs
-	if vim.fn.executable "fd" then
+	if vim.fn.executable "fd" == 1 then
 		local cmd = { "fd", "--type", "directory", "--strip-cwd-prefix" }
 		dirs = vim.fn.systemlist(cmd)
 		if vim.v.shell_error ~= 0 then
 			error(table.concat(dirs, "\n"))
 		end
-	elseif vim.fn.executable "find" then
+		dirs = vim.tbl_map(function(dir)
+			return (dir:gsub("/$", ""))
+		end, dirs)
+	elseif vim.fn.executable "find" == 1 then
 		local cmd = { "find", "-type", "d" }
 		dirs = vim.fn.systemlist(cmd)
 		if vim.v.shell_error ~= 0 then
@@ -102,10 +120,7 @@ function M.move(source)
 		return
 	end
 
-	local current_dir = vim.fn.fnamemodify(source, ":.:h")
-	if current_dir ~= "." then
-		current_dir = current_dir .. path_sep
-	end
+	local current_dir = vim.fn.fnamemodify(source, ":h")
 	dirs = vim.tbl_filter(function(dir)
 		return dir ~= current_dir
 	end, dirs)
@@ -113,35 +128,28 @@ function M.move(source)
 		table.insert(dirs, 1, ".")
 	end
 	vim.ui.select(dirs, { prompt = "Move to" }, function(target)
-		-- slight optimization (avoids checking if dir is a directory)
-		-- would be needed if `ui.select` could return values not in the list
 		if target == nil then
 			return
 		end
-		if target == "." then
-			target = vim.fn.fnamemodify(source, ":p:t") -- ??
-		else
-			target = target .. path_sep .. vim.fn.fnamemodify(source, ":p:t")
-		end
-		mv(source, target)
+		mv(source, vim.fs.joinpath(target, vim.fn.fnamemodify(source, ":t")))
 	end)
 end
 
 local function file_op(opts)
 	return function(source)
 		source = get_filepath(source)
-		if source == "" then
+		if opts.source_required and source == "" then
 			return
 		end
 		if opts.update then
-			vim.cmd.update(source)
+			update(source)
 		end
 		local default
 		if opts.full_name then
-			default = vim.fn.fnamemodify(source, ":.")
+			default = source
 		else
 			local dirname = vim.fn.fnamemodify(source, ":h")
-			default = dirname ~= "." and dirname .. path_sep or ""
+			default = dirname ~= "." and dirname .. "/" or ""
 		end
 		vim.ui.input({
 			prompt = opts.prompt,
@@ -158,9 +166,9 @@ local function file_op(opts)
 				if opts.dir_action then
 					return opts.dir_action(source, target)
 				end
-				target = target .. path_sep .. vim.fn.fnamemodify(source, "%:t")
+				target = vim.fs.joinpath(target, vim.fn.fnamemodify(source, ":t"))
 			end
-			if target == source then
+			if vim.fn.fnamemodify(target, ":p") == vim.fn.fnamemodify(source, ":p") then
 				return
 			end
 			if not ensure_dir(target) then
@@ -173,6 +181,7 @@ end
 
 M.rename = file_op {
 	prompt = "rename",
+	source_required = true,
 	update = true,
 	action = mv,
 	full_name = true,
@@ -180,12 +189,12 @@ M.rename = file_op {
 
 M.duplicate = file_op {
 	prompt = "duplicate",
+	source_required = true,
 	update = true,
 	action = function(source, target)
-		local uv = require "luv"
-		local succ, errormsg = uv.fs_copyfile(source, target, { excl = true })
+		local succ, errormsg = vim.uv.fs_copyfile(source, target, { excl = true })
 		if succ then
-			vim.cmd.edit(target)
+			edit(target)
 		else
 			vim.notify("Could not duplicate file: " .. errormsg, log_error)
 		end
@@ -215,7 +224,7 @@ M.create_from_selection = file_op {
 		local prev_reg = vim.fn.getreg "z"
 		leave_visual_mode()
 		vim.cmd [['<,'>delete z]]
-		vim.cmd.edit(target)
+		edit(target)
 		vim.cmd "0put z"
 		vim.fn.setreg("z", prev_reg) -- restore register content
 	end,
@@ -223,27 +232,26 @@ M.create_from_selection = file_op {
 
 function M.delete(target)
 	target = get_filepath(target)
-	if not target then
+	if target == "" then
 		return
 	end
-	confirm(
-		string.format("Delete %q (y/n)?", vim.fn.fnamemodify(target, "%:.")),
-		function()
-			-- avoid deleting file if buffer has never been written to disk
-			if vim.fn.filereadable(target) == 1 then
-				local filename = vim.fn.fnamemodify(target, "%:t")
-				local directory = vim.fn.fnamemodify(target, ":p:h")
-				local cwd = vim.fn.getcwd()
-				M.config.delete(target)
-				while directory ~= cwd and vim.fn.delete(directory, "d") == 0 do
-					directory = vim.fn.fnamemodify(directory, ":h")
-				end
-				vim.notify(string.format("%q deleted.", filename))
+	confirm(string.format("Delete %q (y/n)?", target), function()
+		-- avoid deleting file if buffer has never been written to disk
+		if vim.fn.filereadable(target) == 1 then
+			local filename = vim.fn.fnamemodify(target, ":t")
+			local directory = vim.fn.fnamemodify(target, ":p:h")
+			local cwd = vim.fn.getcwd()
+			M.config.delete(target)
+			while directory ~= cwd and vim.fn.delete(directory, "d") == 0 do
+				directory = vim.fn.fnamemodify(directory, ":h")
 			end
-			M.config.bdelete()
-		end,
-		M.config.confirm_delete
-	)
+			vim.notify(string.format("%q deleted.", filename))
+		end
+		local bufnr = find_buffer(target)
+		if bufnr then
+			M.config.bdelete(bufnr)
+		end
+	end, M.config.confirm_delete)
 end
 
 function M.chmod_x(target)
@@ -251,18 +259,23 @@ function M.chmod_x(target)
 	if target == "" then
 		return
 	end
-	vim.cmd.update(target)
+	update(target)
 	local perm = vim.fn.getfperm(target)
 	perm = perm:gsub("r(.)%-", "r%1x") -- add x to every group that has r
 	vim.fn.setfperm(target, perm)
-	vim.cmd.edit() -- reload the file
+	local bufnr = find_buffer(target)
+	if bufnr then
+		vim.api.nvim_buf_call(bufnr, function()
+			vim.cmd.edit()
+		end)
+	end
 end
 
 ---Quote a path for the shell, only when it contains special characters
 ---@param path string
 ---@return string
 local function shell_quote(path)
-	if path:match("^[%w%%%+,%-%./:=@_][%w%%%+,%-%./:=@_~]*$") then
+	if path:match "^[%w%%%+,%-%./:=@_][%w%%%+,%-%./:=@_~]*$" then
 		return path
 	end
 	return "'" .. path:gsub("'", "'\\''") .. "'"
@@ -272,7 +285,7 @@ end
 ---@param path string
 ---@return string
 local function shell_quote_home(path)
-	local rest = path:match("^~/(.+)$")
+	local rest = path:match "^~/(.+)$"
 	if rest then
 		return "~/" .. shell_quote(rest)
 	end
